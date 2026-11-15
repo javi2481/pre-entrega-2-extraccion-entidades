@@ -1,28 +1,25 @@
-"""Pydantic contract for the extraction pipeline.
-Contrato de Pydantic del pipeline: define qué tiene que devolver el modelo
-y valida cada campo antes de que el resultado llegue a la app.
-"""
+"""Contrato Pydantic de la salida del pipeline."""
 
 from enum import Enum
 
 from pydantic import BaseModel, Field, field_validator
 
+MIN_SUMMARY_LENGTH = 10
 
-# Allowed criticality levels. The model can only answer one of these three values.
-# Niveles de criticidad permitidos. El modelo solo puede responder uno de estos tres valores.
+
 class Criticality(str, Enum):
     BAJA = "baja"
     MEDIA = "media"
     ALTA = "alta"
 
 
-# Structured output of the pipeline: technologies, criticality and a short technical summary.
-# Salida estructurada del pipeline: tecnologías, criticidad y un resumen técnico corto.
-#
-# Las reglas (lista no vacía, resumen con contenido) están en validadores y no en
-# Field(min_length=...), así el JSON Schema que se envía al proveedor queda simple y
-# lo aceptan tanto OpenAI como Anthropic. La validación ocurre igual, del lado de Python.
 class TechnicalExtraction(BaseModel):
+    """Tecnologías, criticidad y un resumen técnico corto.
+
+    Las reglas están en validadores y no en Field(min_length=...) para que el
+    JSON Schema que se envía al proveedor sea simple y lo acepten OpenAI y Anthropic.
+    """
+
     tecnologias: list[str] = Field(
         description="Technologies, frameworks, databases or services mentioned in the text"
     )
@@ -33,26 +30,27 @@ class TechnicalExtraction(BaseModel):
         description="One or two sentences summarizing the technical situation"
     )
 
-    # Clean the list (strip spaces, drop empties and duplicates) and require at least one item.
-    # Limpia la lista (espacios, vacíos y duplicados) y exige al menos una tecnología.
     @field_validator("tecnologias")
     @classmethod
-    def check_tecnologias(cls, value: list[str]) -> list[str]:
+    def clean_tecnologias(cls, value: list[str]) -> list[str]:
+        """Quita espacios, vacíos y duplicados (sin distinguir mayúsculas); exige al menos una."""
         cleaned: list[str] = []
-        for tech in value:
-            tech = tech.strip()
-            if tech and tech.lower() not in (t.lower() for t in cleaned):
+        seen: set[str] = set()
+        for tech in (t.strip() for t in value):
+            if tech and tech.lower() not in seen:
+                seen.add(tech.lower())
                 cleaned.append(tech)
+
         if not cleaned:
             raise ValueError("tecnologias must contain at least one technology")
         return cleaned
 
-    # The summary must have real content, not an empty string or a single word.
-    # El resumen tiene que tener contenido real, no un string vacío o una sola palabra.
     @field_validator("resumen_tecnico")
     @classmethod
     def check_resumen(cls, value: str) -> str:
         value = value.strip()
-        if len(value) < 10:
-            raise ValueError("resumen_tecnico is too short (min 10 characters)")
+        if len(value) < MIN_SUMMARY_LENGTH:
+            raise ValueError(
+                f"resumen_tecnico is too short (min {MIN_SUMMARY_LENGTH} characters)"
+            )
         return value

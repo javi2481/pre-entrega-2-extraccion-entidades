@@ -1,13 +1,20 @@
-"""Chain tests with a fake model: no API keys and no network.
-Tests de la cadena con un modelo falso: sin API keys y sin red.
-"""
+"""Tests de la cadena con un modelo falso: sin API keys y sin red."""
 
+import httpx
+import openai
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 from pydantic import ValidationError
 
-from chain import ExtractionError, InvalidOutputError, build_chain, check_output, process_text
+from chain import (
+    ExtractionError,
+    InvalidOutputError,
+    build_chain,
+    build_model,
+    check_output,
+    process_text,
+)
 from schemas import TechnicalExtraction
 
 VALID = TechnicalExtraction(
@@ -17,24 +24,31 @@ VALID = TechnicalExtraction(
 )
 
 
-# Build what with_structured_output(include_raw=True) returns: raw message + parsed + error.
-# Arma lo que devuelve with_structured_output(include_raw=True): mensaje crudo + parseado + error.
 def answer(parsed=None, parsing_error=None, finish_reason="stop") -> dict:
+    """Imita lo que devuelve with_structured_output(include_raw=True)."""
     raw = AIMessage(content="", response_metadata={"finish_reason": finish_reason})
     return {"raw": raw, "parsed": parsed, "parsing_error": parsing_error}
 
 
-# Fake chat model: each call returns the next prepared answer.
-# Modelo falso: cada llamada devuelve la siguiente respuesta preparada.
-class FakeModel:
-    def __init__(self, answers: list[dict]) -> None:
-        self.answers = answers
-        self.calls = 0
+def connection_error() -> openai.APIConnectionError:
+    return openai.APIConnectionError(request=httpx.Request("POST", "https://example.test"))
 
-    def with_structured_output(self, schema, include_raw=False):
-        def respond(_prompt):
+
+class FakeModel:
+    """Modelo falso: cada llamada devuelve la siguiente respuesta preparada."""
+
+    def __init__(self, answers: list) -> None:
+        self.answers = answers
+        self.prompts = []
+
+    @property
+    def calls(self) -> int:
+        return len(self.prompts)
+
+    def with_structured_output(self, schema, include_raw=False, **kwargs):
+        def respond(prompt):
             result = self.answers[min(self.calls, len(self.answers) - 1)]
-            self.calls += 1
+            self.prompts.append(prompt)
             if isinstance(result, Exception):
                 raise result
             return result
@@ -70,23 +84,24 @@ def test_check_output_detects_missing_output():
         check_output(answer(parsed=None))
 
 
-# --- chain + retry --------------------------------------------------------
+# --- cadena y reintentos --------------------------------------------------
 
 
 async def test_chain_returns_validated_object():
     chain = build_chain(FakeModel([answer(parsed=VALID)]), backoff=False)
-    result = await chain.ainvoke({"text": "FastAPI timeout"})
-    assert result == VALID
+    assert await chain.ainvoke({"text": "FastAPI timeout"}) == VALID
 
 
-async def test_chain_retries_malformed_json_and_recovers():
+async def test_chain_retries_invalid_output_with_feedback():
     model = FakeModel([answer(parsing_error=ValueError("bad JSON")), answer(parsed=VALID)])
-    chain = build_chain(model, max_attempts=3, backoff=False)
+    chain = build_chain(model, backoff=False)
 
     result = await chain.ainvoke({"text": "FastAPI timeout"})
 
     assert result == VALID
-    assert model.calls == 2  # falló una vez y el reintento funcionó
+    assert model.calls == 2
+    assert "rejected" not in model.prompts[0].to_string()
+    assert "rejected: Invalid output: bad JSON" in model.prompts[1].to_string()
 
 
 async def test_chain_gives_up_after_max_attempts():
@@ -98,21 +113,42 @@ async def test_chain_gives_up_after_max_attempts():
     assert model.calls == 3
 
 
+async def test_chain_retries_transient_errors_with_same_prompt():
+    model = FakeModel([connection_error(), answer(parsed=VALID)])
+    chain = build_chain(model, backoff=False)
+
+    assert await chain.ainvoke({"text": "FastAPI timeout"}) == VALID
+    assert model.calls == 2
+    assert model.prompts[0] == model.prompts[1]
+
+
 async def test_chain_does_not_retry_permanent_errors():
     model = FakeModel([PermissionError("invalid API key")])
-    chain = build_chain(model, max_attempts=3, backoff=False)
+    chain = build_chain(model, backoff=False)
 
     with pytest.raises(PermissionError):
         await chain.ainvoke({"text": "FastAPI timeout"})
-    assert model.calls == 1  # un error que no es temporal no se reintenta
+    assert model.calls == 1
 
 
 # --- process_text ---------------------------------------------------------
 
 
-async def test_process_text_wraps_final_error():
+async def test_process_text_wraps_invalid_output():
     chain = build_chain(FakeModel([answer(parsed=None)]), max_attempts=2, backoff=False)
     with pytest.raises(ExtractionError):
+        await process_text("FastAPI timeout", chain)
+
+
+async def test_process_text_wraps_provider_errors():
+    chain = build_chain(FakeModel([connection_error()]), max_attempts=2, backoff=False)
+    with pytest.raises(ExtractionError):
+        await process_text("FastAPI timeout", chain)
+
+
+async def test_process_text_does_not_hide_bugs():
+    chain = build_chain(FakeModel([KeyError("bug")]), backoff=False)
+    with pytest.raises(KeyError):
         await process_text("FastAPI timeout", chain)
 
 
@@ -121,7 +157,18 @@ async def test_process_text_rejects_empty_text():
         await process_text("   ", build_chain(FakeModel([answer(parsed=VALID)])))
 
 
-# --- schema ---------------------------------------------------------------
+# --- build_model ----------------------------------------------------------
+
+
+def test_build_model_sets_timeout(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
+    monkeypatch.setenv("LLM_TIMEOUT", "15")
+
+    assert build_model("openai").request_timeout == 15
+
+
+# --- esquema --------------------------------------------------------------
 
 
 def test_schema_cleans_technologies():

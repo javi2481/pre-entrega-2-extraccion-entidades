@@ -1,11 +1,12 @@
-"""LCEL pipeline: prompt | model.with_structured_output(Schema), with retries.
-Pipeline LCEL: prompt | model.with_structured_output(Schema), con reintentos.
+"""Pipeline LCEL que convierte texto crudo en un TechnicalExtraction validado.
 
-Flujo:
-    texto -> ChatPromptTemplate -> modelo con salida estructurada
-          -> check_output (finish_reason + validación) -> TechnicalExtraction
-Si el JSON viene mal formado, incompleto o cortado, check_output lanza
-InvalidOutputError y .with_retry() vuelve a llamar al modelo.
+    texto -> prompt -> modelo estructurado -> check_output -> TechnicalExtraction
+
+Hay dos tipos de reintento:
+- Errores transitorios (red, rate limit, 5xx): se reintenta la misma llamada
+  con espera exponencial, porque la respuesta no tuvo nada de malo.
+- Salida inválida (cortada, JSON roto, no cumple el esquema): se vuelve a
+  preguntar incluyendo el error, para que el modelo sepa qué corregir.
 """
 
 import logging
@@ -15,7 +16,7 @@ import anthropic
 import openai
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableLambda
 from langchain_openai import ChatOpenAI
 
@@ -25,38 +26,39 @@ logger = logging.getLogger("pipeline")
 
 PROVIDERS = ("openai", "anthropic")
 
-# Values that mean "the model ran out of tokens and the answer was cut".
-# Valores que indican "el modelo se quedó sin tokens y la respuesta se cortó".
-TRUNCATED_REASONS = {"length", "max_tokens"}  # OpenAI: finish_reason, Anthropic: stop_reason
+# OpenAI indica el corte con finish_reason="length"; Anthropic, con stop_reason="max_tokens".
+TRUNCATED_REASONS = {"length", "max_tokens"}
 
 
-# Raised when the model answer is truncated, malformed or does not match the schema.
-# Se lanza cuando la respuesta del modelo está cortada, mal formada o no cumple el esquema.
 class InvalidOutputError(Exception):
-    pass
+    """La respuesta del modelo está cortada, mal formada o no cumple el esquema."""
 
 
-# Raised by process_text() when every attempt failed.
-# La lanza process_text() cuando fallaron todos los intentos.
 class ExtractionError(Exception):
-    pass
+    """Fallaron todos los intentos de extracción."""
 
 
-# Errors worth retrying: bad output from the model, rate limits and network problems.
-# Un 401 (API key inválida) no se reintenta: volver a probar no lo soluciona.
-RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (
-    InvalidOutputError,
+# Solo errores temporales. Un 401 (API key inválida) o un 400 no se arreglan reintentando.
+# Los timeouts heredan de APIConnectionError, y el OverloadedError (529) de Anthropic
+# hereda de InternalServerError.
+TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
     openai.RateLimitError,
-    openai.APIConnectionError,  # incluye los timeouts
+    openai.APIConnectionError,
+    openai.InternalServerError,
     anthropic.RateLimitError,
     anthropic.APIConnectionError,
+    anthropic.InternalServerError,
 )
 
-# --- Prompt ---------------------------------------------------------------
-# Template modular: {format_instructions} se completa una sola vez con .partial()
-# y {text} en cada llamada. Nada de f-strings: LangChain maneja las variables.
+# Errores esperables que process_text() convierte en ExtractionError. Cualquier otro
+# (un bug en el código, por ejemplo) se propaga tal cual para no ocultarlo.
+EXTRACTION_ERRORS: tuple[type[BaseException], ...] = (
+    InvalidOutputError,
+    openai.APIError,
+    anthropic.APIError,
+)
 
-FORMAT_INSTRUCTIONS = """\
+FIELD_RULES = """\
 - tecnologias: list every technology, framework, language, database, cloud service \
 or tool mentioned. Use their official names (e.g. "PostgreSQL", not "postgres"). \
 Never return an empty list; if the text is vague, infer the most likely technology.
@@ -71,24 +73,22 @@ PROMPT = ChatPromptTemplate.from_messages(
             "system",
             "You are a senior software engineer who extracts technical entities "
             "from raw text such as error logs or architecture descriptions.\n\n"
-            "Follow these rules for each field:\n{format_instructions}",
+            "Follow these rules for each field:\n{field_rules}",
         ),
         ("human", "Analyze this text:\n\n{text}"),
+        # Vacío en el primer intento; después lleva el error del intento anterior.
+        MessagesPlaceholder("feedback", optional=True),
     ]
-).partial(format_instructions=FORMAT_INSTRUCTIONS)
+).partial(field_rules=FIELD_RULES)
 
 
-# --- Model ----------------------------------------------------------------
-
-
-# Build the chat model from the environment (.env), same idea as from_env() in Module 1.
-# Arma el modelo de chat a partir del .env, misma idea que from_env() del Módulo 1.
 def build_model(provider: str | None = None) -> BaseChatModel:
+    """Crea el modelo de chat de `provider` a partir de las variables <PROVIDER>_*."""
     provider = provider or os.getenv("LLM_PROVIDER", "openai")
     if provider not in PROVIDERS:
         raise ValueError(f"Unknown provider '{provider}'. Use: {', '.join(PROVIDERS)}")
 
-    prefix = provider.upper()  # OPENAI_... o ANTHROPIC_...
+    prefix = provider.upper()
     api_key = os.getenv(f"{prefix}_API_KEY")
     model = os.getenv(f"{prefix}_MODEL")
     if not api_key or not model:
@@ -98,106 +98,110 @@ def build_model(provider: str | None = None) -> BaseChatModel:
         "model": model,
         "api_key": api_key,
         "max_tokens": int(os.getenv("LLM_MAX_TOKENS", 1024)),
-        "max_retries": 0,  # los reintentos los hace .with_retry(), no el SDK
+        # Sin timeout, el SDK espera hasta 10 minutos por una llamada colgada.
+        "timeout": float(os.getenv("LLM_TIMEOUT", 60)),
+        "max_retries": 0,  # los reintentos los maneja la cadena, no el SDK
     }
-    base_url = os.getenv(f"{prefix}_BASE_URL")
-    if base_url:
-        params["base_url"] = base_url
-        if provider == "openai":
-            # ChatOpenAI envía "max_completion_tokens" (nombre nuevo de OpenAI), pero
-            # varios proveedores compatibles (ej. DeepSeek) solo entienden "max_tokens"
-            # y sin esto ignoran el límite en silencio.
-            params["extra_body"] = {"max_tokens": params["max_tokens"]}
-    temperature = os.getenv("LLM_TEMPERATURE")
-    if temperature:  # sin definir = no se envía (los modelos actuales no la usan)
+
+    if temperature := os.getenv("LLM_TEMPERATURE"):
         params["temperature"] = float(temperature)
 
-    if provider == "anthropic":
-        return ChatAnthropic(**params)
-    return ChatOpenAI(**params)
+    if base_url := os.getenv(f"{prefix}_BASE_URL"):
+        params["base_url"] = base_url
+        if provider == "openai":
+            # ChatOpenAI envía "max_completion_tokens"; las APIs compatibles como
+            # DeepSeek solo leen "max_tokens" y, si no lo reciben, ignoran el límite.
+            params["extra_body"] = {"max_tokens": params["max_tokens"]}
+
+    model_class = ChatAnthropic if provider == "anthropic" else ChatOpenAI
+    return model_class(**params)
 
 
-# --- Validation step ------------------------------------------------------
-
-
-# Check the raw answer before using it: detect truncation and parsing errors.
-# Revisa la respuesta cruda antes de usarla: detecta cortes y errores de parseo.
-#
-# Con include_raw=True, with_structured_output() NO lanza excepción si el parseo
-# falla: la deja en "parsing_error". Por eso la lanzamos acá; si no, .with_retry()
-# nunca se enteraría del error.
 def check_output(result: dict) -> TechnicalExtraction:
+    """Devuelve el objeto parseado o lanza InvalidOutputError.
+
+    Con include_raw=True, los errores de parseo se devuelven en vez de lanzarse,
+    así que hay que lanzarlos acá para que la cadena se entere.
+    """
     metadata = result["raw"].response_metadata
     reason = metadata.get("finish_reason") or metadata.get("stop_reason")
 
-    # 1) ¿La respuesta se cortó por falta de tokens? Entonces el objeto está incompleto.
     if reason in TRUNCATED_REASONS:
-        logger.warning("Validation failed: response truncated (finish_reason=%s)", reason)
-        raise InvalidOutputError(f"Response truncated (finish_reason={reason})")
+        error = f"Response truncated (finish_reason={reason}). Keep the answer shorter."
+    elif result["parsing_error"] is not None:
+        error = f"Invalid output: {result['parsing_error']}"
+    elif result["parsed"] is None:
+        error = "Model returned no structured output"
+    else:
+        logger.info("Validation OK (finish_reason=%s)", reason)
+        return result["parsed"]
 
-    # 2) ¿El JSON estaba mal formado o no cumplía el esquema de Pydantic?
-    if result["parsing_error"] is not None:
-        logger.warning("Validation failed: %s", result["parsing_error"])
-        raise InvalidOutputError(f"Invalid output: {result['parsing_error']}")
-
-    # 3) ¿El modelo no devolvió nada estructurado?
-    if result["parsed"] is None:
-        logger.warning("Validation failed: model returned no structured output")
-        raise InvalidOutputError("Model returned no structured output")
-
-    logger.info("Validation OK (finish_reason=%s)", reason)
-    return result["parsed"]
+    logger.warning("Validation failed: %s", error)
+    raise InvalidOutputError(error)
 
 
-# Log every call to the model, so retries are visible in the output.
-# Registra cada llamada al modelo, así los reintentos se ven en la salida.
 def log_attempt(prompt_value):
+    """Registra cada llamada al modelo, así se ven los reintentos."""
     logger.info("Calling model...")
     return prompt_value
 
 
-# --- Chain ----------------------------------------------------------------
+def feedback_for(error: InvalidOutputError) -> list[tuple[str, str]]:
+    """Mensaje que se agrega al prompt para que el modelo corrija su respuesta."""
+    return [
+        (
+            "human",
+            f"Your previous answer was rejected: {error}\n"
+            "Answer again, following the rules for each field.",
+        )
+    ]
 
 
-# Compose the LCEL chain: prompt | (log | structured model | check).with_retry().
-# Arma la cadena LCEL: prompt | (log | modelo estructurado | check).with_retry().
 def build_chain(
     model: BaseChatModel,
     max_attempts: int = 3,
     backoff: bool = True,
     method: str | None = None,
 ) -> Runnable:
-    # method=None usa el default del proveedor. Algunos compatibles con OpenAI
-    # (ej. DeepSeek) no soportan "json_schema" y necesitan "function_calling".
+    """Arma la cadena: hasta `max_attempts` intentos por cada tipo de error.
+
+    `method` cambia la estrategia de salida estructurada; algunas APIs compatibles
+    con OpenAI (ej. DeepSeek) necesitan "function_calling" en vez de "json_schema".
+    """
     extra = {"method": method} if method else {}
     structured_model = model.with_structured_output(
         TechnicalExtraction, include_raw=True, **extra
     )
 
-    # El retry envuelve al modelo Y a la validación: así reintenta tanto errores
-    # de red como JSON mal formado. Si solo envolviera al modelo, un JSON roto
-    # no se reintentaría nunca.
-    validated = (
-        RunnableLambda(log_attempt) | structured_model | RunnableLambda(check_output)
-    ).with_retry(
-        retry_if_exception_type=RETRYABLE_ERRORS,
+    call_model = (RunnableLambda(log_attempt) | structured_model).with_retry(
+        retry_if_exception_type=TRANSIENT_ERRORS,
         stop_after_attempt=max_attempts,
-        wait_exponential_jitter=backoff,  # espera creciente entre intentos
+        wait_exponential_jitter=backoff,
     )
-    return PROMPT | validated
+    attempt = PROMPT | call_model | RunnableLambda(check_output)
+
+    async def extract(inputs: dict) -> TechnicalExtraction:
+        feedback = []
+        for attempt_number in range(1, max_attempts + 1):
+            try:
+                return await attempt.ainvoke({**inputs, "feedback": feedback})
+            except InvalidOutputError as error:
+                if attempt_number == max_attempts:
+                    raise
+                feedback = feedback_for(error)
+
+    return RunnableLambda(extract)
 
 
-# Build the chain from the .env (provider, model and number of retries).
-# Arma la cadena a partir del .env (proveedor, modelo y cantidad de reintentos).
 def build_chain_from_env(provider: str | None = None) -> Runnable:
+    """Arma la cadena con el proveedor, los reintentos y el método definidos en el .env."""
     max_retries = int(os.getenv("LLM_MAX_RETRIES", 2))
     method = os.getenv("LLM_STRUCTURED_METHOD") or None
     return build_chain(build_model(provider), max_attempts=max_retries + 1, method=method)
 
 
-# Run the pipeline on one text and return the validated object.
-# Ejecuta el pipeline sobre un texto y devuelve el objeto validado.
 async def process_text(text: str, chain: Runnable | None = None) -> TechnicalExtraction:
+    """Ejecuta el pipeline sobre `text`; lanza ExtractionError si fallan todos los intentos."""
     if not text or not text.strip():
         raise ValueError("text must not be empty")
 
@@ -205,8 +209,8 @@ async def process_text(text: str, chain: Runnable | None = None) -> TechnicalExt
     logger.info("Processing text (%d chars)", len(text))
     try:
         result = await chain.ainvoke({"text": text})
-    except Exception as e:
-        logger.error("Extraction failed after retries: %s: %s", type(e).__name__, e)
+    except EXTRACTION_ERRORS as e:
+        logger.error("Extraction failed: %s: %s", type(e).__name__, e)
         raise ExtractionError(str(e)) from e
 
     logger.info(

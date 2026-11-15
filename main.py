@@ -1,9 +1,8 @@
-"""Test script: runs the pipeline on a clear text and on an ambiguous one.
-Script de prueba: corre el pipeline sobre un texto claro y sobre uno ambiguo.
+"""Ejecuta el pipeline sobre un texto claro y sobre uno ambiguo.
 
 Uso:
-    python main.py              # usa LLM_PROVIDER del archivo .env
-    python main.py anthropic    # elige el proveedor desde la línea de comandos
+    python main.py              # proveedor de LLM_PROVIDER en el .env
+    python main.py anthropic    # proveedor desde la línea de comandos
 """
 
 import asyncio
@@ -28,9 +27,8 @@ SAMPLES = {
 }
 
 
-# Load the .env, build the chain once and process every sample.
-# Carga el .env, arma la cadena una sola vez y procesa cada ejemplo.
 async def main() -> None:
+    """Arma la cadena una sola vez y procesa cada ejemplo."""
     load_dotenv()
     provider = sys.argv[1] if len(sys.argv) > 1 else None
 
@@ -50,7 +48,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")  # para que Windows muestre los acentos
+    sys.stdout.reconfigure(encoding="utf-8")  # muestra los acentos en la consola de Windows
     logging.basicConfig(
         stream=sys.stdout,  # logs y resultados en el mismo canal, en orden
         level=logging.INFO,
