@@ -1,5 +1,5 @@
 [project]
-name = "technical-entity-pipeline"
+name = "pre-entrega-2-extraccion-entidades"
 version = "0.1.0"
 requires-python = ">=3.12"
 
