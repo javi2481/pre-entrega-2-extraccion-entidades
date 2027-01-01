@@ -1,5 +1,7 @@
 """Tests de la cadena con un modelo falso: sin API keys y sin red."""
 
+import re
+
 import httpx
 import openai
 import pytest
@@ -120,6 +122,16 @@ async def test_chain_retries_transient_errors_with_same_prompt():
     assert await chain.ainvoke({"text": "FastAPI timeout"}) == VALID
     assert model.calls == 2
     assert model.prompts[0] == model.prompts[1]
+
+
+async def test_chain_logs_duration_of_every_attempt(caplog):
+    caplog.set_level("INFO", logger="pipeline")
+    model = FakeModel([connection_error(), answer(parsed=None), answer(parsed=VALID)])
+
+    await build_chain(model, backoff=False).ainvoke({"text": "FastAPI timeout"})
+
+    durations = [m for m in caplog.messages if re.fullmatch(r"Model call took \d+\.\d{2}s", m)]
+    assert len(durations) == model.calls == 3
 
 
 async def test_chain_does_not_retry_permanent_errors():

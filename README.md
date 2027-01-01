@@ -37,20 +37,21 @@ psycopg2.OperationalError: FATAL: remaining connection slots are reserved
 for PostgreSQL superuser. 37% of requests returning 503.
 ```
 
-Salida real con `deepseek-chat` (objeto `TechnicalExtraction` validado):
+Salida real de `python main.py openai` (objeto `TechnicalExtraction` validado):
 
 ```text
 INFO    pipeline: Processing text (256 chars)
 INFO    pipeline: Calling model...
+INFO    pipeline: Model call took 1.43s
 INFO    pipeline: Validation OK (finish_reason=tool_calls)
 INFO    pipeline: Extraction OK: 5 technologies, criticality=alta
 ```
 
 ```json
 {
-  "tecnologias": ["FastAPI", "uvicorn", "Redis", "PostgreSQL", "psycopg2"],
+  "tecnologias": ["FastAPI", "Uvicorn", "Redis", "PostgreSQL", "psycopg2"],
   "nivel_de_criticidad": "alta",
-  "resumen_tecnico": "El worker de FastAPI (uvicorn) sufre un timeout en el endpoint /orders debido al agotamiento del pool de conexiones en Redis y PostgreSQL. Como consecuencia, el 37% de las peticiones devuelven errores 503."
+  "resumen_tecnico": "El worker de FastAPI bajo Uvicorn agota el tiempo de espera en /orders mientras Redis rechaza conexiones por exceso de las mismas y PostgreSQL no tiene slots de conexión disponibles (reservados para superusuario). El 37% de las peticiones devuelven 503, lo que indica una caída parcial del servicio en producción."
 }
 ```
 
@@ -111,7 +112,7 @@ flowchart LR
 La cadena, en `chain.py`:
 
 ```python
-call_model = (RunnableLambda(log_attempt) | structured_model).with_retry(
+call_model = RunnableLambda(timed_call).with_retry(  # llama a structured_model y mide el tiempo
     retry_if_exception_type=TRANSIENT_ERRORS, stop_after_attempt=max_attempts
 )
 attempt = PROMPT | call_model | RunnableLambda(check_output)
@@ -131,7 +132,7 @@ attempt = PROMPT | call_model | RunnableLambda(check_output)
 5. **Reintentos.** Hay dos tipos, porque cada error necesita una respuesta distinta:
    - **Transitorios** (red, timeout, 429, 5xx): `.with_retry()` repite la misma llamada con espera exponencial. La respuesta no tenía nada de malo; el problema era la red o el proveedor.
    - **Salida inválida**: se vuelve a preguntar agregando el error al prompt. Repetir el mismo prompt suele dar el mismo error; con el feedback, el modelo sabe qué corregir.
-6. **`process_text(text)`.** Ejecuta la cadena con `.ainvoke()` y registra cada paso con `logging`. Si falla por un error esperable (salida inválida o un error de la API), lanza `ExtractionError`. Cualquier otro error (un bug, por ejemplo) se propaga tal cual para no ocultarlo.
+6. **`process_text(text)`.** Ejecuta la cadena con `.ainvoke()` y registra cada paso con `logging`, incluido el tiempo de cada llamada al modelo (`Model call took ...`), también si falla. Las esperas entre reintentos no se cuentan. Si falla por un error esperable (salida inválida o un error de la API), lanza `ExtractionError`. Cualquier otro error (un bug, por ejemplo) se propaga tal cual para no ocultarlo.
 
 ### Por qué `check_output` lanza la excepción
 
@@ -158,10 +159,12 @@ Salida real de `python main.py` apuntando a un servidor que no responde (`OPENAI
 
 ```text
 === Log de error (texto claro) ===
-10:47:38 INFO    pipeline: Processing text (256 chars)
-10:47:38 INFO    pipeline: Calling model...
-10:47:41 INFO    pipeline: Calling model...
-10:47:43 ERROR   pipeline: Extraction failed after retries: OpenAIConnectionError: Connection error.
+18:20:07 INFO    pipeline: Processing text (256 chars)
+18:20:07 INFO    pipeline: Calling model...
+18:20:09 INFO    pipeline: Model call took 2.08s
+18:20:11 INFO    pipeline: Calling model...
+18:20:13 INFO    pipeline: Model call took 2.05s
+18:20:13 ERROR   pipeline: Extraction failed: OpenAIConnectionError: Connection error.
 [error] Connection error.
 ```
 
@@ -169,16 +172,19 @@ Se ven los dos intentos (`Calling model...`) y después el error controlado. El 
 
 ### Ejemplo: probar la detección de respuestas cortadas
 
-Con `LLM_MAX_TOKENS=20` el modelo no llega a terminar el JSON. Salida real con DeepSeek:
+Con `LLM_MAX_TOKENS=20` el modelo no llega a terminar el JSON. Salida real:
 
 ```text
 INFO    pipeline: Calling model...
-WARNING pipeline: Validation failed: response truncated (finish_reason=length)
+INFO    pipeline: Model call took 1.29s
+WARNING pipeline: Validation failed: Response truncated (finish_reason=length). Keep the answer shorter.
 INFO    pipeline: Calling model...
-WARNING pipeline: Validation failed: response truncated (finish_reason=length)
+INFO    pipeline: Model call took 1.39s
+WARNING pipeline: Validation failed: Response truncated (finish_reason=length). Keep the answer shorter.
 INFO    pipeline: Calling model...
-WARNING pipeline: Validation failed: response truncated (finish_reason=length)
-ERROR   pipeline: Extraction failed after retries: InvalidOutputError: Response truncated (finish_reason=length)
+INFO    pipeline: Model call took 0.92s
+WARNING pipeline: Validation failed: Response truncated (finish_reason=length). Keep the answer shorter.
+ERROR   pipeline: Extraction failed: InvalidOutputError: Response truncated (finish_reason=length). Keep the answer shorter.
 ```
 
 El objeto incompleto nunca llega a la app: se detecta, se reintenta y, si sigue cortado, termina en un error controlado.
@@ -214,5 +220,6 @@ Los tests usan un modelo falso, no necesitan API keys y cubren:
 - Un error que persiste: la cadena se rinde después de `max_attempts`.
 - Que un error permanente no se reintente.
 - Que `process_text` envuelva los errores esperables en `ExtractionError` y no oculte los bugs.
+- Que se registre la duración de cada intento, incluidos los que fallan.
 - Que `LLM_TIMEOUT` llegue al modelo.
 - Las reglas del esquema (lista vacía, criticidad desconocida, resumen corto, limpieza de duplicados).

@@ -11,6 +11,7 @@ Hay dos tipos de reintento:
 
 import logging
 import os
+import time
 
 import anthropic
 import openai
@@ -140,12 +141,6 @@ def check_output(result: dict) -> TechnicalExtraction:
     raise InvalidOutputError(error)
 
 
-def log_attempt(prompt_value):
-    """Registra cada llamada al modelo, así se ven los reintentos."""
-    logger.info("Calling model...")
-    return prompt_value
-
-
 def feedback_for(error: InvalidOutputError) -> list[tuple[str, str]]:
     """Mensaje que se agrega al prompt para que el modelo corrija su respuesta."""
     return [
@@ -173,7 +168,16 @@ def build_chain(
         TechnicalExtraction, include_raw=True, **extra
     )
 
-    call_model = (RunnableLambda(log_attempt) | structured_model).with_retry(
+    async def timed_call(prompt_value) -> dict:
+        """Llama al modelo y registra cuánto tardó el intento, aunque falle."""
+        logger.info("Calling model...")
+        start = time.perf_counter()
+        try:
+            return await structured_model.ainvoke(prompt_value)
+        finally:
+            logger.info("Model call took %.2fs", time.perf_counter() - start)
+
+    call_model = RunnableLambda(timed_call).with_retry(
         retry_if_exception_type=TRANSIENT_ERRORS,
         stop_after_attempt=max_attempts,
         wait_exponential_jitter=backoff,
