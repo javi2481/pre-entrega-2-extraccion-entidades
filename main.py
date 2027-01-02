@@ -27,8 +27,11 @@ SAMPLES = {
 }
 
 
-async def main() -> None:
-    """Arma la cadena una sola vez y procesa cada ejemplo."""
+async def main() -> int:
+    """Arma la cadena una sola vez y procesa cada ejemplo.
+
+    Devuelve el código de salida: 0 si todo funcionó, 1 si algo falló.
+    """
     load_dotenv()
     provider = sys.argv[1] if len(sys.argv) > 1 else None
 
@@ -36,7 +39,9 @@ async def main() -> None:
         chain = build_chain_from_env(provider)
     except ValueError as e:
         print(f"Configuration error: {e}")
-        return
+        return 1
+
+    exit_code = 0
 
     for title, text in SAMPLES.items():
         print(f"\n=== {title} ===")
@@ -45,6 +50,9 @@ async def main() -> None:
             print(result.model_dump_json(indent=2))
         except ExtractionError as e:
             print(f"[error] {e}")
+            exit_code = 1
+
+    return exit_code
 
 
 if __name__ == "__main__":
@@ -57,4 +65,4 @@ if __name__ == "__main__":
     )
     for name in ("httpx", "httpx2"):  # oculta el log de cada request HTTP
         logging.getLogger(name).setLevel(logging.WARNING)
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

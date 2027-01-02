@@ -127,6 +127,7 @@ attempt = PROMPT | call_model | RunnableLambda(check_output)
 3. **Salida estructurada.** `with_structured_output()` usa Tool Calling o JSON Schema del proveedor para que el modelo responda con la forma de `TechnicalExtraction`.
 4. **Validación (`check_output`).** Revisa la respuesta cruda **antes** de usarla:
    - `finish_reason == "length"` (OpenAI) o `stop_reason == "max_tokens"` (Anthropic): la respuesta se cortó por falta de tokens y el objeto está incompleto.
+     Con `json_schema`, el SDK de OpenAI no devuelve la respuesta cortada: lanza `LengthFinishReasonError`. La cadena lo convierte en el mismo `InvalidOutputError`.
    - `parsing_error`: el JSON estaba mal formado o no cumplía el esquema.
    - `parsed is None`: el modelo no devolvió nada estructurado.
 5. **Reintentos.** Hay dos tipos, porque cada error necesita una respuesta distinta:

@@ -7,6 +7,7 @@ import openai
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
+from openai.types.chat import ChatCompletion
 from pydantic import ValidationError
 
 from chain import (
@@ -34,6 +35,14 @@ def answer(parsed=None, parsing_error=None, finish_reason="stop") -> dict:
 
 def connection_error() -> openai.APIConnectionError:
     return openai.APIConnectionError(request=httpx.Request("POST", "https://example.test"))
+
+
+def length_error() -> openai.LengthFinishReasonError:
+    """Lo que lanza el SDK de OpenAI con json_schema si la respuesta se corta."""
+    completion = ChatCompletion(
+        id="x", choices=[], created=0, model="gpt-test", object="chat.completion"
+    )
+    return openai.LengthFinishReasonError(completion=completion)
 
 
 class FakeModel:
@@ -104,6 +113,21 @@ async def test_chain_retries_invalid_output_with_feedback():
     assert model.calls == 2
     assert "rejected" not in model.prompts[0].to_string()
     assert "rejected: Invalid output: bad JSON" in model.prompts[1].to_string()
+
+
+async def test_chain_retries_truncation_raised_by_openai_sdk():
+    model = FakeModel([length_error(), answer(parsed=VALID)])
+    chain = build_chain(model, backoff=False)
+
+    assert await chain.ainvoke({"text": "FastAPI timeout"}) == VALID
+    assert model.calls == 2
+    assert "rejected: Response truncated" in model.prompts[1].to_string()
+
+
+async def test_process_text_wraps_truncation_raised_by_openai_sdk():
+    chain = build_chain(FakeModel([length_error()]), max_attempts=2, backoff=False)
+    with pytest.raises(ExtractionError, match="truncated"):
+        await process_text("FastAPI timeout", chain)
 
 
 async def test_chain_gives_up_after_max_attempts():

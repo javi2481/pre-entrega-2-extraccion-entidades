@@ -118,6 +118,13 @@ def build_model(provider: str | None = None) -> BaseChatModel:
     return model_class(**params)
 
 
+def truncated_error(reason: str) -> InvalidOutputError:
+    """Registra que la respuesta se cortó y devuelve el error que activa el reintento."""
+    error = f"Response truncated (finish_reason={reason}). Keep the answer shorter."
+    logger.warning("Validation failed: %s", error)
+    return InvalidOutputError(error)
+
+
 def check_output(result: dict) -> TechnicalExtraction:
     """Devuelve el objeto parseado o lanza InvalidOutputError.
 
@@ -128,8 +135,8 @@ def check_output(result: dict) -> TechnicalExtraction:
     reason = metadata.get("finish_reason") or metadata.get("stop_reason")
 
     if reason in TRUNCATED_REASONS:
-        error = f"Response truncated (finish_reason={reason}). Keep the answer shorter."
-    elif result["parsing_error"] is not None:
+        raise truncated_error(reason)
+    if result["parsing_error"] is not None:
         error = f"Invalid output: {result['parsing_error']}"
     elif result["parsed"] is None:
         error = "Model returned no structured output"
@@ -174,6 +181,9 @@ def build_chain(
         start = time.perf_counter()
         try:
             return await structured_model.ainvoke(prompt_value)
+        except openai.LengthFinishReasonError as e:
+            # Con json_schema, el SDK de OpenAI lanza este error antes de check_output.
+            raise truncated_error("length") from e
         finally:
             logger.info("Model call took %.2fs", time.perf_counter() - start)
 
